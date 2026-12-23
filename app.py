@@ -177,7 +177,32 @@ def show_flash() -> None:
 
 
 def get_client() -> LogRegistryClient:
-    """Instantiate a `LogRegistryClient` configured from session state."""
+    """Build a client from Streamlit Secrets when Sepolia is configured; otherwise use Ganache."""
+    try:
+        secrets = st.secrets
+        rpc = str(secrets.get("SEPOLIA_RPC_URL", "")).strip()
+        address = str(secrets.get("CONTRACT_ADDRESS", "")).strip()
+        private_key = str(secrets.get("WALLET_PRIVATE_KEY", "")).strip()
+        chain_id = int(secrets.get("CHAIN_ID", 0) or 0)
+    except Exception:
+        rpc, address, private_key, chain_id = "", "", "", 0
+
+    if rpc or address or private_key:
+        if not (rpc and address and private_key):
+            raise RuntimeError(
+                "Sepolia Secrets incomplete. Configure SEPOLIA_RPC_URL, CONTRACT_ADDRESS, "
+                "CHAIN_ID and WALLET_PRIVATE_KEY in Streamlit Secrets."
+            )
+        abi_path = Path(__file__).resolve().parent / "build" / "LogRegistry.json"
+        abi_data = json.loads(abi_path.read_text(encoding="utf-8"))
+        return LogRegistryClient(
+            rpc_url=rpc,
+            network_mode="sepolia",
+            chain_id=chain_id,
+            private_key=private_key,
+            contract_address=address,
+            contract_abi=abi_data["abi"],
+        )
     return LogRegistryClient(rpc_url=st.session_state["rpc_url"])
 
 
@@ -243,8 +268,9 @@ def ensure_genesis_block(client: LogRegistryClient) -> None:
     genesis = bc.chain[0]
     storage.save_block(genesis, anchored=False)
 
-    account = get_active_account(client)
-    try_anchor_single_block(genesis, client, account)
+    if client.network_mode != "sepolia":
+        account = get_active_account(client)
+        try_anchor_single_block(genesis, client, account)
     storage.create_backup()
     storage.set_meta("initialized", "1")
 
@@ -403,6 +429,7 @@ ensure_genesis_block(client)
 blocks, meta_rows, db_warnings = storage.load_blocks()
 ganache_connected = client.is_connected()
 contract_ready, contract_status_msg = client.is_contract_ready()
+network_label = "Sepolia" if client.network_mode == "sepolia" else "Ganache"
 
 with st.sidebar:
     render_html(
@@ -432,11 +459,11 @@ with st.sidebar:
     st.markdown("---")
     st.caption("Network & Seal Settings")
     if ganache_connected and contract_ready:
-        render_html(status_badge("Ganache + Contract Ready", "connected"))
+        render_html(status_badge(f"{network_label} + Contract Ready", "connected"))
     elif ganache_connected:
-        render_html(status_badge("Ganache Up (No Contract)", "warning"))
+        render_html(status_badge(f"{network_label} Up (Contract Not Ready)", "warning"))
     else:
-        render_html(status_badge("Offline Mode (Ganache Down)", "offline"))
+        render_html(status_badge(f"Offline Mode ({network_label} Unavailable)", "offline"))
 
     st.write("")
     new_diff = st.slider(
@@ -1076,7 +1103,7 @@ elif page == "Tamper Test":
             st.rerun()
 
     with d_col:
-        if st.button("Reset Demo Data (10 Sample Logs)", key="btn_reset_demo", use_container_width=True):
+        if st.button("Reset Demo Data (10 Sample Logs)", key="btn_reset_demo", use_container_width=True, disabled=client.network_mode == "sepolia"):
             with st.spinner("Resetting database, redeploying contract (if connected), and sealing 10 sample slips..."):
                 storage.clear_all_blocks()
                 storage.clear_verification_history()
@@ -1165,47 +1192,57 @@ elif page == "Tamper Test":
 elif page == "Chain & Contract":
     render_hero(
         "Ethereum Smart Contract (LogRegistry.sol)",
-        "Manage Ganache RPC connection, unlocked accounts, contract deployment, checkpoints, and events",
+        ("Manage Sepolia wallet signing, contract state, checkpoints, and events" if client.network_mode == "sepolia" else "Manage Ganache RPC connection, unlocked accounts, contract deployment, checkpoints, and events"),
         right_html=status_badge(
             "Contract Connected" if contract_ready else "Contract Unavailable",
             "connected" if contract_ready else "offline",
         ),
     )
 
-    st.subheader("Ganache Connection Settings")
-    cfg1, cfg2 = st.columns([2.5, 1])
-    with cfg1:
-        rpc_input = st.text_input(
-            "Ganache RPC URL",
-            value=st.session_state["rpc_url"],
-            placeholder="http://127.0.0.1:7545",
-        )
-    with cfg2:
-        st.write("")
-        st.write("")
-        if st.button("Save & Reconnect", key="btn_save_rpc"):
-            cleaned_rpc = rpc_input.strip() or DEFAULT_RPC_URL
-            st.session_state["rpc_url"] = cleaned_rpc
-            storage.set_meta("rpc_url", cleaned_rpc)
-            st.rerun()
-
-    accounts = client.get_accounts()
-    if accounts:
-        current_acct = get_active_account(client) or accounts[0]
-        acct_idx = accounts.index(current_acct) if current_acct in accounts else 0
-        chosen_acct = st.selectbox(
-            "Active Ganache Account (unlocked, used for .transact())",
-            options=accounts,
-            index=acct_idx,
-        )
-        if chosen_acct != st.session_state.get("selected_account"):
-            st.session_state["selected_account"] = chosen_acct
-            storage.set_meta("selected_account", chosen_acct)
+    if client.network_mode == "sepolia":
+        st.subheader("Sepolia Network Configuration")
+        st.caption("RPC endpoint and signing key are securely loaded from Streamlit Secrets; they are not displayed here.")
+        st.write(f"**Network:** Ethereum Sepolia  |  **Chain ID:** 11155111")
+        accounts = client.get_accounts()
+        if accounts:
+            st.write(f"**Signing wallet:** `{accounts[0]}`")
+        st.write(f"**Contract:** `{client.contract_address}`")
+        if not ganache_connected:
+            st.error("Sepolia RPC unavailable or wrong chain. Check Streamlit Secrets and Alchemy endpoint.")
     else:
-        st.warning(
-            f"Ganache is not reachable at `{st.session_state['rpc_url']}`. "
-            "Start Ganache to deploy contracts or anchor slips."
-        )
+        st.subheader("Ganache Connection Settings")
+        cfg1, cfg2 = st.columns([2.5, 1])
+        with cfg1:
+            rpc_input = st.text_input(
+                "Ganache RPC URL",
+                value=st.session_state["rpc_url"],
+                placeholder="http://127.0.0.1:7545",
+            )
+        with cfg2:
+            st.write("")
+            st.write("")
+            if st.button("Save & Reconnect", key="btn_save_rpc"):
+                cleaned_rpc = rpc_input.strip() or DEFAULT_RPC_URL
+                st.session_state["rpc_url"] = cleaned_rpc
+                storage.set_meta("rpc_url", cleaned_rpc)
+                st.rerun()
+        accounts = client.get_accounts()
+        if accounts:
+            current_acct = get_active_account(client) or accounts[0]
+            acct_idx = accounts.index(current_acct) if current_acct in accounts else 0
+            chosen_acct = st.selectbox(
+                "Active Ganache Account (unlocked, used for .transact())",
+                options=accounts,
+                index=acct_idx,
+            )
+            if chosen_acct != st.session_state.get("selected_account"):
+                st.session_state["selected_account"] = chosen_acct
+                storage.set_meta("selected_account", chosen_acct)
+        else:
+            st.warning(
+                f"Ganache is not reachable at `{st.session_state['rpc_url']}`. "
+                "Start Ganache to deploy contracts or anchor slips."
+            )
 
     st.markdown("---")
     st.subheader("Contract Deployment & State")
@@ -1231,7 +1268,9 @@ elif page == "Chain & Contract":
             COLOR_WARNING,
         )
 
-    if st.button("Deploy / Redeploy Contract", key="btn_deploy_contract", disabled=not ganache_connected):
+    if client.network_mode == "sepolia":
+        st.info("Sepolia LogRegistry is already deployed. Remote redeployment is intentionally disabled.")
+    elif st.button("Deploy / Redeploy Contract", key="btn_deploy_contract", disabled=not ganache_connected):
         try:
             with st.spinner("Compiling LogRegistry.sol (Solidity 0.8.19, paris) & deploying..."):
                 acct = get_active_account(client)
@@ -1274,7 +1313,7 @@ elif page == "Chain & Contract":
             except Exception as exc:
                 st.warning(f"Could not read latest checkpoint: {exc}")
         else:
-            st.caption("Connect Ganache and deploy LogRegistry to read checkpoints.")
+            st.caption(f"Connect {network_label} and configure LogRegistry to read checkpoints.")
 
     with cp_col2:
         st.write("")
@@ -1320,4 +1359,4 @@ elif page == "Chain & Contract":
         except Exception as exc:
             st.warning(f"Unable to load events: {exc}")
     else:
-        st.caption("Events will appear once Ganache is connected and contract is deployed.")
+        st.caption(f"Events will appear once {network_label} is connected and LogRegistry is available.")
