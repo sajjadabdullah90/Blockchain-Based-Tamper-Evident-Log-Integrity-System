@@ -1,11 +1,11 @@
 """
 Web3.py client for compiling, deploying, and interacting with `LogRegistry.sol` on Ganache.
 
-Design constraints respected throughout:
-  - Uses web3.py 6.x (`Web3.HTTPProvider` + Ganache unlocked accounts via `.transact()`).
-  - Never uses raw private-key signing or hardcoded chain IDs.
-  - Compiles Solidity 0.8.19 with `evmVersion: "paris"` (avoids PUSH0 on older Ganache).
-  - Falls back to `build/LogRegistry.json` if present (for Remix-compiled artifacts).
+Design constraints:
+  - Preserves the local Ganache unlocked-account workflow.
+  - Supports locally signed Sepolia transactions using secrets supplied by the app.
+  - Verifies Sepolia chain ID and contract ownership before enabling writes.
+  - Never deploys or replaces the configured remote Sepolia contract.
 """
 
 from __future__ import annotations
@@ -98,57 +98,98 @@ def load_or_compile_contract(
 
 
 class LogRegistryClient:
-    """High-level wrapper around Web3.py for the `LogRegistry` smart contract."""
+    """Network-aware LogRegistry client supporting local Ganache and signed Sepolia transactions."""
 
     def __init__(
         self,
         rpc_url: str = DEFAULT_RPC_URL,
         contract_info_path: Path | str = DEFAULT_CONTRACT_INFO_PATH,
-        timeout_seconds: int = 4,
+        timeout_seconds: int = 15,
+        network_mode: str = "ganache",
+        chain_id: Optional[int] = None,
+        private_key: Optional[str] = None,
+        contract_address: Optional[str] = None,
+        contract_abi: Optional[list[dict[str, Any]]] = None,
     ) -> None:
+        self.network_mode = (network_mode or "ganache").strip().lower()
+        if self.network_mode not in {"ganache", "sepolia"}:
+            raise ValueError("Unsupported network mode. Use 'ganache' or 'sepolia'.")
         self.rpc_url = rpc_url.strip() or DEFAULT_RPC_URL
         self.contract_info_path = Path(contract_info_path)
+        self.chain_id = int(chain_id) if chain_id is not None else None
+        self.contract_address = None
+        self.contract_abi = contract_abi
+        self._account = None
+
+        if self.network_mode == "sepolia":
+            if not self.rpc_url or not private_key or not contract_address or contract_abi is None:
+                raise ValueError(
+                    "Sepolia configuration is incomplete. Check SEPOLIA_RPC_URL, "
+                    "WALLET_PRIVATE_KEY, CONTRACT_ADDRESS and the bundled contract ABI."
+                )
+            if self.chain_id != 11155111:
+                raise ValueError("Sepolia requires CHAIN_ID = 11155111.")
+            try:
+                self._account = Web3().eth.account.from_key(private_key.strip())
+                self.contract_address = Web3.to_checksum_address(contract_address.strip())
+            except Exception:
+                raise ValueError("Invalid Sepolia wallet key or contract address.") from None
+
         self.w3 = Web3(
-            Web3.HTTPProvider(
-                self.rpc_url, request_kwargs={"timeout": timeout_seconds}
-            )
+            Web3.HTTPProvider(self.rpc_url, request_kwargs={"timeout": timeout_seconds})
         )
 
     def is_connected(self) -> bool:
-        """Return True if the Ganache JSON-RPC endpoint responds cleanly."""
+        """Return whether the configured JSON-RPC endpoint is reachable on the expected chain."""
         try:
-            return bool(self.w3.is_connected())
+            if not self.w3.is_connected():
+                return False
+            if self.network_mode == "sepolia":
+                return int(self.w3.eth.chain_id) == 11155111
+            return True
         except Exception:
             return False
 
     def get_accounts(self) -> list[str]:
-        """Return unlocked Ganache accounts as checksummed Ethereum addresses."""
+        """Return the configured signer in Sepolia mode or unlocked Ganache accounts."""
         if not self.is_connected():
             return []
+        if self.network_mode == "sepolia":
+            return [Web3.to_checksum_address(self._account.address)]
         try:
             return [Web3.to_checksum_address(acct) for acct in self.w3.eth.accounts]
         except Exception:
             return []
 
     def _resolve_account(self, from_account: Optional[str] = None) -> str:
-        """Select a valid unlocked account from Ganache."""
+        """Resolve and validate the transaction sender."""
         accounts = self.get_accounts()
         if not accounts:
-            raise RuntimeError(
-                f"No unlocked accounts found on Ganache at {self.rpc_url}."
-            )
+            expected = "Sepolia RPC/signer" if self.network_mode == "sepolia" else "Ganache"
+            raise RuntimeError(f"No usable account is available from {expected}.")
         if from_account:
-            checksummed = Web3.to_checksum_address(from_account)
-            if checksummed in accounts:
-                return checksummed
+            try:
+                requested = Web3.to_checksum_address(from_account)
+            except Exception:
+                raise ValueError("The selected sender address is invalid.") from None
+            if requested not in accounts:
+                raise ValueError("Selected sender does not match the configured transaction account.")
+            return requested
         return accounts[0]
 
     def has_saved_contract_info(self) -> bool:
-        """Return True if `contract_info.json` exists on disk."""
-        return self.contract_info_path.exists()
+        return self.get_saved_contract_info() is not None
 
     def get_saved_contract_info(self) -> Optional[dict[str, Any]]:
-        """Read `contract_info.json` if it exists and is valid JSON."""
+        """Return configured Sepolia contract metadata or local contract_info.json."""
+        if self.network_mode == "sepolia":
+            return {
+                "address": self.contract_address,
+                "abi": self.contract_abi,
+                "deployer": self._account.address,
+                "rpc_url": self.rpc_url,
+                "network": "Sepolia",
+            }
         if not self.contract_info_path.exists():
             return None
         try:
@@ -165,101 +206,86 @@ class LogRegistryClient:
         sol_path: Path | str = DEFAULT_CONTRACT_SOL_PATH,
         build_json_path: Path | str = DEFAULT_BUILD_JSON_PATH,
     ) -> dict[str, Any]:
-        """Compile (or load build JSON) and deploy `LogRegistry` to Ganache."""
+        """Deploy only in local Ganache mode; remote Sepolia contract is pre-deployed."""
+        if self.network_mode == "sepolia":
+            raise RuntimeError("The configured Sepolia contract is already deployed; redeployment is disabled.")
         if not self.is_connected():
-            raise ConnectionError(
-                f"Cannot connect to Ganache RPC at {self.rpc_url}."
-            )
-
+            raise ConnectionError(f"Cannot connect to Ganache RPC at {self.rpc_url}.")
         deployer = self._resolve_account(from_account)
         abi, bytecode, compile_source = load_or_compile_contract(
             sol_path=sol_path, build_json_path=build_json_path
         )
-
         factory = self.w3.eth.contract(abi=abi, bytecode=bytecode)
         tx_hash = factory.constructor().transact({"from": deployer})
         receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
-
         contract_address = Web3.to_checksum_address(receipt["contractAddress"])
         info_payload = {
-            "address": contract_address,
-            "abi": abi,
-            "deployer": deployer,
-            "rpc_url": self.rpc_url,
-            "compile_source": compile_source,
+            "address": contract_address, "abi": abi, "deployer": deployer,
+            "rpc_url": self.rpc_url, "compile_source": compile_source,
         }
-        self.contract_info_path.write_text(
-            json.dumps(info_payload, indent=2), encoding="utf-8"
-        )
-
+        self.contract_info_path.write_text(json.dumps(info_payload, indent=2), encoding="utf-8")
         return {
-            "address": contract_address,
-            "tx_hash": tx_hash.hex(),
-            "block_number": int(receipt["blockNumber"]),
-            "gas_used": int(receipt["gasUsed"]),
-            "deployer": deployer,
-            "compile_source": compile_source,
+            "address": contract_address, "tx_hash": tx_hash.hex(),
+            "block_number": int(receipt["blockNumber"]), "gas_used": int(receipt["gasUsed"]),
+            "deployer": deployer, "compile_source": compile_source,
         }
 
     def get_contract(self) -> tuple[Contract, str]:
-        """Load the deployed `LogRegistry` contract instance and verify bytecode exists."""
+        """Load the configured contract and ensure deployed bytecode exists."""
         if not self.is_connected():
-            raise ConnectionError(
-                f"Ganache node is unreachable at {self.rpc_url}."
-            )
-
+            label = "Sepolia" if self.network_mode == "sepolia" else "Ganache"
+            raise ConnectionError(f"{label} RPC is unreachable or connected to the wrong chain.")
         info = self.get_saved_contract_info()
         if not info:
-            raise FileNotFoundError(
-                "No deployed contract found (contract_info.json missing). Please deploy the contract first."
-            )
-
+            raise FileNotFoundError("No deployed LogRegistry contract is configured.")
         address = Web3.to_checksum_address(info["address"])
         code = self.w3.eth.get_code(address)
         if not code or len(code) == 0:
-            raise RuntimeError(
-                f"No contract bytecode found at {address}. Ganache may have been restarted; please redeploy."
-            )
-
-        contract = self.w3.eth.contract(address=address, abi=info["abi"])
-        return contract, address
+            raise RuntimeError(f"No contract bytecode found at {address}.")
+        return self.w3.eth.contract(address=address, abi=info["abi"]), address
 
     def is_contract_ready(self) -> tuple[bool, str]:
-        """Return (ready, human_readable_status_message) without throwing."""
+        """Check RPC, deployed bytecode and (on Sepolia) signer ownership."""
         if not self.is_connected():
+            if self.network_mode == "sepolia":
+                return False, "Sepolia RPC unavailable or chain ID is not 11155111."
             return False, f"Ganache unreachable at {self.rpc_url}"
         try:
-            _, address = self.get_contract()
+            contract, address = self.get_contract()
+            if self.network_mode == "sepolia":
+                owner = Web3.to_checksum_address(contract.functions.owner().call())
+                signer = Web3.to_checksum_address(self._account.address)
+                if owner != signer:
+                    return False, (
+                        f"Wallet/owner mismatch. Contract owner is {owner}, "
+                        f"configured signer is {signer}. No transactions will be sent."
+                    )
             return True, f"Connected to LogRegistry at {address}"
         except Exception as exc:
             return False, str(exc)
 
     def get_owner(self) -> str:
-        """Return the contract owner address."""
         contract, _ = self.get_contract()
         return Web3.to_checksum_address(contract.functions.owner().call())
 
     def get_total_logs(self) -> int:
-        """Return the number of log records stored on-chain."""
         contract, _ = self.get_contract()
         return int(contract.functions.totalLogs().call())
 
-    def get_log(self, index: int) -> dict[str, Any]:
-        """Fetch a single anchored log record from the smart contract."""
+    def get_total_checkpoints(self) -> int:
         contract, _ = self.get_contract()
-        idx, data_hash, block_hash, ts, submitter = contract.functions.getLog(
-            int(index)
-        ).call()
+        return int(contract.functions.totalCheckpoints().call())
+
+    def get_log(self, index: int) -> dict[str, Any]:
+        contract, _ = self.get_contract()
+        idx, data_hash, block_hash, ts, submitter = contract.functions.getLog(int(index)).call()
         return {
-            "index": int(idx),
-            "data_hash": bytes32_to_hex(data_hash),
-            "block_hash": bytes32_to_hex(block_hash),
-            "timestamp": int(ts),
+            "index": int(idx), "data_hash": bytes32_to_hex(data_hash),
+            "block_hash": bytes32_to_hex(block_hash), "timestamp": int(ts),
             "submitter": Web3.to_checksum_address(submitter),
         }
 
     def get_all_on_chain_hashes(self) -> tuple[dict[int, str], int]:
-        """Return ({index: block_hash_hex}, total_logs) for every on-chain record."""
         contract, _ = self.get_contract()
         total = int(contract.functions.totalLogs().call())
         hashes: dict[int, str] = {}
@@ -268,79 +294,109 @@ class LogRegistryClient:
             hashes[int(idx)] = bytes32_to_hex(block_hash)
         return hashes, total
 
+    def _send_signed(self, function_call: Any, sender: str) -> tuple[Any, Any]:
+        """Build, locally sign and broadcast a Sepolia contract transaction."""
+        if self.network_mode != "sepolia":
+            raise RuntimeError("Signed transaction path is only available in Sepolia mode.")
+        resolved = self._resolve_account(sender)
+        if Web3.to_checksum_address(resolved) != Web3.to_checksum_address(self._account.address):
+            raise ValueError("Transaction sender does not match the configured signer.")
+        tx_params: dict[str, Any] = {
+            "from": resolved,
+            "nonce": self.w3.eth.get_transaction_count(resolved, "pending"),
+            "chainId": 11155111,
+        }
+        try:
+            latest_block = self.w3.eth.get_block("latest")
+            base_fee = latest_block.get("baseFeePerGas")
+            if base_fee is not None:
+                try:
+                    priority = int(self.w3.eth.max_priority_fee)
+                    tx_params["maxPriorityFeePerGas"] = priority
+                    tx_params["maxFeePerGas"] = int(base_fee) * 2 + priority
+                except Exception:
+                    tx_params["gasPrice"] = int(self.w3.eth.gas_price)
+            else:
+                tx_params["gasPrice"] = int(self.w3.eth.gas_price)
+            estimate = function_call.estimate_gas({"from": resolved})
+            tx_params["gas"] = max(int(estimate * 1.2), int(estimate) + 10000)
+            tx = function_call.build_transaction(tx_params)
+            signed = self.w3.eth.account.sign_transaction(tx, self._account.key)
+            raw_tx = getattr(signed, "rawTransaction", None)
+            if raw_tx is None:
+                raw_tx = signed.raw_transaction
+            tx_hash = self.w3.eth.send_raw_transaction(raw_tx)
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+            if int(receipt.get("status", 1)) != 1:
+                raise RuntimeError("The blockchain rejected the transaction (execution reverted).")
+            return tx_hash, receipt
+        except Exception as exc:
+            message = str(exc).lower()
+            if "insufficient funds" in message:
+                raise RuntimeError("Insufficient Sepolia test ETH for gas. Get free Sepolia test ETH and retry.") from None
+            if "nonce" in message:
+                raise RuntimeError("Sepolia transaction nonce conflict. Wait briefly and retry.") from None
+            if "timeout" in message or "timed out" in message:
+                raise RuntimeError("Sepolia transaction confirmation timed out. Check the transaction on Etherscan before retrying.") from None
+            if isinstance(exc, RuntimeError) and "rejected" in str(exc):
+                raise
+            raise RuntimeError(f"Sepolia transaction failed: {type(exc).__name__}. Check RPC, wallet balance and contract permissions.") from None
+
+    def _send_function(self, function_call: Any, sender: str) -> tuple[Any, Any]:
+        if self.network_mode == "sepolia":
+            return self._send_signed(function_call, sender)
+        tx_hash = function_call.transact({"from": sender})
+        return tx_hash, self.w3.eth.wait_for_transaction_receipt(tx_hash)
+
     def anchor_block(
-        self,
-        index: int,
-        data_hash_hex: str,
-        block_hash_hex: str,
+        self, index: int, data_hash_hex: str, block_hash_hex: str,
         from_account: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Anchor a single local block hash onto `LogRegistry` via `.transact()`."""
         contract, _ = self.get_contract()
         sender = self._resolve_account(from_account)
-        data_b32 = hex_to_bytes32(data_hash_hex)
-        block_b32 = hex_to_bytes32(block_hash_hex)
-
-        tx_hash = contract.functions.addLog(
-            int(index), data_b32, block_b32
-        ).transact({"from": sender})
-        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
-
+        data_b32, block_b32 = hex_to_bytes32(data_hash_hex), hex_to_bytes32(block_hash_hex)
+        tx_hash, receipt = self._send_function(
+            contract.functions.addLog(int(index), data_b32, block_b32), sender
+        )
         return {
-            "tx_hash": tx_hash.hex(),
-            "eth_block_number": int(receipt["blockNumber"]),
-            "gas_used": int(receipt["gasUsed"]),
-            "submitter": sender,
+            "tx_hash": tx_hash.hex(), "eth_block_number": int(receipt["blockNumber"]),
+            "gas_used": int(receipt["gasUsed"]), "submitter": sender,
         }
 
     def anchor_checkpoint(
-        self,
-        fingerprint_hex: str,
-        from_account: Optional[str] = None,
+        self, fingerprint_hex: str, from_account: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Anchor a chain-wide SHA-256 fingerprint checkpoint on-chain."""
         contract, _ = self.get_contract()
         sender = self._resolve_account(from_account)
-        fp_b32 = hex_to_bytes32(fingerprint_hex)
-
-        tx_hash = contract.functions.anchorCheckpoint(fp_b32).transact(
-            {"from": sender}
+        tx_hash, receipt = self._send_function(
+            contract.functions.anchorCheckpoint(hex_to_bytes32(fingerprint_hex)), sender
         )
-        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
         return {
-            "tx_hash": tx_hash.hex(),
-            "eth_block_number": int(receipt["blockNumber"]),
-            "gas_used": int(receipt["gasUsed"]),
-            "submitter": sender,
+            "tx_hash": tx_hash.hex(), "eth_block_number": int(receipt["blockNumber"]),
+            "gas_used": int(receipt["gasUsed"]), "submitter": sender,
         }
 
     def get_latest_checkpoint(self) -> Optional[dict[str, Any]]:
-        """Read the latest on-chain checkpoint, or None if no checkpoint has been anchored."""
         contract, _ = self.get_contract()
         fp, block_count, ts, submitter = contract.functions.getLatestCheckpoint().call()
         if int(ts) == 0:
             return None
         return {
-            "chain_fingerprint": bytes32_to_hex(fp),
-            "block_count": int(block_count),
-            "timestamp": int(ts),
-            "submitter": Web3.to_checksum_address(submitter),
+            "chain_fingerprint": bytes32_to_hex(fp), "block_count": int(block_count),
+            "timestamp": int(ts), "submitter": Web3.to_checksum_address(submitter),
         }
 
     def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Read `LogAnchored` events from block 0 up to latest, newest first."""
         contract, _ = self.get_contract()
         events = contract.events.LogAnchored.get_logs(fromBlock=0)
         parsed: list[dict[str, Any]] = []
         for ev in reversed(events[-limit:]):
             args = ev["args"]
-            parsed.append(
-                {
-                    "index": int(args["index"]),
-                    "block_hash": bytes32_to_hex(args["blockHash"]),
-                    "submitter": Web3.to_checksum_address(args["submitter"]),
-                    "tx_hash": ev["transactionHash"].hex(),
-                    "eth_block_number": int(ev["blockNumber"]),
-                }
-            )
+            parsed.append({
+                "index": int(args["index"]), "block_hash": bytes32_to_hex(args["blockHash"]),
+                "submitter": Web3.to_checksum_address(args["submitter"]),
+                "tx_hash": ev["transactionHash"].hex(),
+                "eth_block_number": int(ev["blockNumber"]),
+            })
         return parsed
+
