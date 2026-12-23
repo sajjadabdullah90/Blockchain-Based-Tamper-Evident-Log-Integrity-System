@@ -1,11 +1,11 @@
 """
 Web3.py client for compiling, deploying, and interacting with `LogRegistry.sol` on Ganache.
 
-Design constraints respected throughout:
-  - Uses web3.py 6.x (`Web3.HTTPProvider` + Ganache unlocked accounts via `.transact()`).
-  - Never uses raw private-key signing or hardcoded chain IDs.
-  - Compiles Solidity 0.8.19 with `evmVersion: "paris"` (avoids PUSH0 on older Ganache).
-  - Falls back to `build/LogRegistry.json` if present (for Remix-compiled artifacts).
+Design constraints:
+  - Preserves the local Ganache unlocked-account workflow.
+  - Supports locally signed Sepolia transactions using secrets supplied by the app.
+  - Verifies Sepolia chain ID and contract ownership before enabling writes.
+  - Never deploys or replaces the configured remote Sepolia contract.
 """
 
 from __future__ import annotations
