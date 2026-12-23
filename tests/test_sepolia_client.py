@@ -80,3 +80,59 @@ def test_owner_mismatch_blocks_contract_readiness():
     ready, message = client.is_contract_ready()
     assert not ready
     assert "Wallet/owner mismatch" in message
+
+
+
+def test_sepolia_signed_transaction_uses_local_signing_and_raw_broadcast():
+    client = LogRegistryClient(
+        rpc_url="https://example.invalid",
+        network_mode="sepolia",
+        chain_id=11155111,
+        private_key=TEST_PRIVATE_KEY,
+        contract_address="0x" + "11" * 20,
+        contract_abi=[],
+    )
+    client.get_accounts = Mock(return_value=[TEST_ADDRESS])
+    client.w3.eth.get_transaction_count = Mock(return_value=7)
+    client.w3.eth.get_block = Mock(return_value={"baseFeePerGas": 100})
+    client.w3.eth.max_priority_fee = 3
+    client.w3.eth.account.sign_transaction = Mock(return_value=Mock(rawTransaction=b"signed"))
+    client.w3.eth.send_raw_transaction = Mock(return_value=bytes.fromhex("aa" * 32))
+    client.w3.eth.wait_for_transaction_receipt = Mock(
+        return_value={"status": 1, "blockNumber": 123, "gasUsed": 45000}
+    )
+    fn = Mock()
+    fn.estimate_gas.return_value = 30000
+    fn.build_transaction.return_value = {"to": "0x" + "11" * 20, "gas": 46000}
+
+    tx_hash, receipt = client._send_signed(fn, TEST_ADDRESS)
+
+    assert tx_hash == bytes.fromhex("aa" * 32)
+    assert receipt["status"] == 1
+    client.w3.eth.account.sign_transaction.assert_called_once()
+    client.w3.eth.send_raw_transaction.assert_called_once_with(b"signed")
+
+
+def test_sepolia_insufficient_funds_error_is_sanitized():
+    client = LogRegistryClient(
+        rpc_url="https://example.invalid",
+        network_mode="sepolia",
+        chain_id=11155111,
+        private_key=TEST_PRIVATE_KEY,
+        contract_address="0x" + "11" * 20,
+        contract_abi=[],
+    )
+    client.get_accounts = Mock(return_value=[TEST_ADDRESS])
+    client.w3.eth.get_transaction_count = Mock(return_value=0)
+    client.w3.eth.get_block = Mock(return_value={"baseFeePerGas": 100})
+    client.w3.eth.max_priority_fee = 3
+    client.w3.eth.account.sign_transaction = Mock(return_value=Mock(rawTransaction=b"signed"))
+    client.w3.eth.send_raw_transaction = Mock(
+        side_effect=ValueError("insufficient funds for gas * price + value")
+    )
+    fn = Mock()
+    fn.estimate_gas.return_value = 30000
+    fn.build_transaction.return_value = {"to": "0x" + "11" * 20, "gas": 46000}
+
+    with pytest.raises(RuntimeError, match="Insufficient Sepolia test ETH"):
+        client._send_signed(fn, TEST_ADDRESS)
