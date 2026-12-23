@@ -122,7 +122,7 @@ class LogRegistryClient:
         self._account = None
 
         if self.network_mode == "sepolia":
-            if not self.rpc_url or not private_key or not contract_address or not contract_abi:
+            if not self.rpc_url or not private_key or not contract_address or contract_abi is None:
                 raise ValueError(
                     "Sepolia configuration is incomplete. Check SEPOLIA_RPC_URL, "
                     "WALLET_PRIVATE_KEY, CONTRACT_ADDRESS and the bundled contract ABI."
@@ -310,9 +310,12 @@ class LogRegistryClient:
             latest_block = self.w3.eth.get_block("latest")
             base_fee = latest_block.get("baseFeePerGas")
             if base_fee is not None:
-                priority = int(self.w3.eth.max_priority_fee)
-                tx_params["maxPriorityFeePerGas"] = priority
-                tx_params["maxFeePerGas"] = int(base_fee) * 2 + priority
+                try:
+                    priority = int(self.w3.eth.max_priority_fee)
+                    tx_params["maxPriorityFeePerGas"] = priority
+                    tx_params["maxFeePerGas"] = int(base_fee) * 2 + priority
+                except Exception:
+                    tx_params["gasPrice"] = int(self.w3.eth.gas_price)
             else:
                 tx_params["gasPrice"] = int(self.w3.eth.gas_price)
             estimate = function_call.estimate_gas({"from": resolved})
