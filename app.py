@@ -1254,14 +1254,17 @@ elif page == "Chain & Contract":
             _, c_addr = client.get_contract()
             owner_addr = client.get_owner()
             total_on_chain = client.get_total_logs()
+            total_checkpoints = client.get_total_checkpoints()
         except Exception:
-            c_addr, owner_addr, total_on_chain = "Error", "Error", 0
+            c_addr, owner_addr, total_on_chain, total_checkpoints = "Error", "Error", 0, 0
         render_panel("Deployed LogRegistry Address", c_addr, ACCENT_GREEN)
-        c_left, c_right = st.columns(2)
+        c_left, c_mid, c_right = st.columns(3)
         with c_left:
             render_panel("Owner Address", owner_addr)
+        with c_mid:
+            render_panel("On-Chain Records", str(total_on_chain), ACCENT_GREEN)
         with c_right:
-            render_panel("On-Chain Records (totalLogs)", str(total_on_chain), ACCENT_GREEN)
+            render_panel("Checkpoints", str(total_checkpoints), ACCENT_GREEN)
     else:
         render_panel(
             "Contract Status",
@@ -1349,6 +1352,7 @@ elif page == "Chain & Contract":
                             "Anchored Hash": shorten_hex(e["block_hash"]),
                             "Submitter": shorten_hex(e["submitter"], 10, 8),
                             "Tx ID": shorten_hex(e["tx_hash"]),
+                            "Sepolia Etherscan": f"https://sepolia.etherscan.io/tx/{e['tx_hash']}" if client.network_mode == "sepolia" else "",
                             "Eth Block": e["eth_block_number"],
                         }
                         for e in events
