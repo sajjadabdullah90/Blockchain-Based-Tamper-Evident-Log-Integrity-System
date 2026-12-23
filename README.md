@@ -1,5 +1,4 @@
 # Blockchain-Based-Tamper-Evident-Log-Integrity-System
-# Blockchain-Based Tamper-Evident Log Integrity System
 
 A dual-layer audit log integrity platform combining a **local SHA-256 Proof-of-Work hash-chain** (persisted in SQLite) with an **append-only Ethereum smart contract (`LogRegistry.sol`)** running on Ganache.
 
