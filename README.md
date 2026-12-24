@@ -2,6 +2,19 @@
 
 A dual-layer audit log integrity platform combining a **local SHA-256 Proof-of-Work hash-chain** (persisted in SQLite) with an **append-only Ethereum smart contract (`LogRegistry.sol`)** running on Ganache.
 
+
+## Project Links
+
+| Resource | Link |
+|---|---|
+| **Live Streamlit App** | [Open the live application](https://tamper-evident-log-system.streamlit.app/) |
+| **Project Report** | [Read the complete project report](docs/PROJECT_REPORT.md) |
+| **Demonstration Video** | [Watch the project walkthrough](https://drive.google.com/file/d/1-X9Iav4OaSrBKpYOdFBuM46eXWQhwsKz/view?usp=sharing) |
+| **GitHub Repository** | [Source code](https://github.com/sajjadabdullah90/Blockchain-Based-Tamper-Evident-Log-Integrity-System) |
+
+> **For evaluation:** Start with the live application, review the project report for architecture and setup details, and watch the demonstration video for the end-to-end walkthrough.
+
+
 ## Architecture Overview
 
 - **Local Hash Chain (`blockchain.py`)**: Every log entry (`source`, `level`, `user`, `message`) is canonically serialized (`sort_keys=True`, fixed separators), linked to the prior block's `hash`, and mined with adjustable Proof-of-Work difficulty (1–5 leading zeros).
