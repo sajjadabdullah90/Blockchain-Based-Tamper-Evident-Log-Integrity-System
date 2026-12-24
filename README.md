@@ -8,7 +8,7 @@ A dual-layer audit log integrity platform combining a **local SHA-256 Proof-of-W
 | Resource | Link |
 |---|---|
 | **Live Streamlit App** | [Open the live application](https://tamper-evident-log-system.streamlit.app/) |
-| **Project Report** | [Read the complete project report](docs/PROJECT_REPORT.md) |
+| **Project Report** | [Read the complete project report](docs/Tamper_Evident_Log_Integrity_System_Report.pdf) |
 | **Demonstration Video** | [Watch the project walkthrough](https://drive.google.com/file/d/1-X9Iav4OaSrBKpYOdFBuM46eXWQhwsKz/view?usp=sharing) |
 | **GitHub Repository** | [Source code](https://github.com/sajjadabdullah90/Blockchain-Based-Tamper-Evident-Log-Integrity-System) |
 
